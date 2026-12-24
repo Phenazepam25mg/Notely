@@ -19,14 +19,11 @@ abstract class NotelyDatabase : RoomDatabase() {
 
         fun getDatabase(context: Context): NotelyDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
+                INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NotelyDatabase::class.java,
                     "notely_database"
-                ).build()
-
-                INSTANCE = instance
-                instance
+                ).build().also { INSTANCE = it }
             }
         }
     }

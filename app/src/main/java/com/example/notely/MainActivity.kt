@@ -1,9 +1,20 @@
 package com.example.notely
 
 import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.activity.ComponentActivity
+import androidx.activity.viewModels
+import kotlinx.coroutines.CancellationException
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.example.notely.ui.theme.NotelyTheme
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -20,7 +31,15 @@ import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
 class MainActivity : ComponentActivity() {
+    private val exporter by viewModels<ExportViewModel>()
+    private val draft by viewModels<NoteDraftViewModel>()
+
+    override fun onStop() {
+        draft.flush(NotelyDatabase.getDatabase(this).noteDao())
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,14 +48,19 @@ class MainActivity : ComponentActivity() {
         val noteDao = database.noteDao()
 
         setContent {
-            NotelyApp(noteDao)
+            NotelyApp(noteDao, draft, exporter)
         }
     }
 }
 
+private fun NoteEntity.matchesSearch(query: String): Boolean =
+    title.contains(query, ignoreCase = true) ||
+        content.contains(query, ignoreCase = true) ||
+        "#$tag".contains(query, ignoreCase = true)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NotelyApp(noteDao: NoteDao) {
+fun NotelyApp(noteDao: NoteDao, draft: NoteDraftViewModel, exporter: ExportViewModel) {
 
     var search by remember { mutableStateOf("") }
     var sortType by remember { mutableStateOf(0) }
@@ -51,32 +75,9 @@ fun NotelyApp(noteDao: NoteDao) {
     var selectedTag by remember {
         mutableStateOf<String?>(null)
     }
-    var showDialog by remember { mutableStateOf(false) }
-    var showDeleteDialog by remember {
-        mutableStateOf(false)
-    }
-    var editingNote by remember {
-        mutableStateOf<NoteEntity?>(null)
-    }
-
-    var title by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var tag by remember { mutableStateOf("") }
-
-    var saving by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf("") }
-
-    val notesFlow = remember(search, noteDao) {
-        if (search.isBlank()) {
-            noteDao.getAllNotes()
-        } else {
-            noteDao.searchNotes(search)
-        }
-    }
-
-    val notes by notesFlow.collectAsState(
-        initial = emptyList()
-    )
+    val saving = draft.busy
+    val editingNote = draft.current
+    val errorMessage = draft.error
 
     val allNotesFlow = remember(noteDao) {
         noteDao.getAllNotes()
@@ -90,6 +91,10 @@ fun NotelyApp(noteDao: NoteDao) {
         .filter { it.isNotBlank() }
         .distinct()
         .sorted()
+
+    val notes = remember(allNotes, search) {
+        if (search.isBlank()) allNotes else allNotes.filter { it.matchesSearch(search) }
+    }
 
     val filteredNotes = notes.filter {
         (selectedTag == null || it.tag == selectedTag) &&
@@ -107,10 +112,34 @@ fun NotelyApp(noteDao: NoteDao) {
         }
     }
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    MaterialTheme {
+    val context = LocalContext.current
+    var exportId by rememberSaveable { mutableStateOf<Int?>(null) }
+    val createFile = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) exporter.write(context.contentResolver, uri, noteDao, exportId)
+    }
+    fun export(note: NoteEntity?) {
+        exportId = note?.id
+        try {
+            createFile.launch(if (note == null) "Notely.txt" else "Заметка-${note.id}.txt")
+        } catch (e: android.content.ActivityNotFoundException) {
+            exporter.message = "Не удалось открыть выбор файла"
+        }
+    }
+    LaunchedEffect(exporter.message) {
+        if (exporter.message.isNotEmpty()) {
+            snackbarHostState.showSnackbar(exporter.message)
+            exporter.message = ""
+        }
+    }
+
+    NotelyTheme {
 
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
                 TopAppBar(
                     title = {
@@ -118,20 +147,21 @@ fun NotelyApp(noteDao: NoteDao) {
                             "Notely",
                             fontWeight = FontWeight.Bold
                         )
+                    },
+                    actions = {
+                        TextButton(
+                            enabled = allNotes.isNotEmpty() && !exporter.writing,
+                            onClick = { export(null) }
+                        ) { Text("Все в TXT") }
                     }
                 )
             },
 
             floatingActionButton = {
                 FloatingActionButton(
+                    modifier = Modifier.semantics { contentDescription = "Создать заметку" },
                     onClick = {
-                        showDeleteDialog = false
-                        editingNote = null
-                        title = ""
-                        content = ""
-                        tag = ""
-                        errorMessage = ""
-                        showDialog = true
+                        draft.open(null)
                     }
                 ) {
                     Text("+")
@@ -246,7 +276,19 @@ fun NotelyApp(noteDao: NoteDao) {
 
                 Spacer(Modifier.height(8.dp))
 
+                if (filteredNotes.isEmpty()) {
+                    Text(
+                        when {
+                            search.isNotBlank() -> "По запросу ничего не найдено"
+                            allNotes.isEmpty() -> "Заметок пока нет. Нажми «+», чтобы создать первую."
+                            showFavorites && selectedTag == null -> "В избранном пока нет заметок"
+                            else -> "Нет заметок с выбранными фильтрами"
+                        }
+                    )
+                }
+
                 LazyColumn(
+                    contentPadding = PaddingValues(bottom = 80.dp),
                     modifier = Modifier.weight(1f),
                     verticalArrangement =
                         Arrangement.spacedBy(10.dp)
@@ -256,13 +298,7 @@ fun NotelyApp(noteDao: NoteDao) {
 
                         Card(
                             onClick = {
-                                showDeleteDialog = false
-                                editingNote = note
-                                title = note.title
-                                content = note.content
-                                tag = note.tag
-                                errorMessage = ""
-                                showDialog = true
+                                draft.open(note)
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -284,14 +320,53 @@ fun NotelyApp(noteDao: NoteDao) {
                                         modifier = Modifier.weight(1f)
                                     )
 
+                                    Box {
+                                        var expanded by remember { mutableStateOf(false) }
+                                        IconButton(
+                                            modifier = Modifier.semantics { contentDescription = "Действия с заметкой" },
+                                            onClick = { expanded = true }
+                                        ) { Text("⋮", fontSize = 24.sp) }
+                                        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                                            DropdownMenuItem(
+                                                text = { Text("Поделиться") },
+                                                onClick = {
+                                                    expanded = false
+                                                    try {
+                                                        context.share(note)
+                                                    } catch (e: RuntimeException) {
+                                                        exporter.message = "Не удалось отправить заметку"
+                                                    }
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Сохранить в TXT") },
+                                                enabled = !exporter.writing,
+                                                onClick = {
+                                                    expanded = false
+                                                    export(note)
+                                                }
+                                            )
+                                        }
+                                    }
                                     IconButton(
+                                        modifier = Modifier.semantics {
+                                            contentDescription = if (note.isFavorite)
+                                                "Убрать из избранного" else "Добавить в избранное"
+                                        },
                                         onClick = {
                                             scope.launch {
-                                                noteDao.updateNote(
-                                                    note.copy(
-                                                        isFavorite = !note.isFavorite
+                                                val updated = try {
+                                                    noteDao.toggleFavorite(note.id) > 0
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    false
+                                                }
+                                                if (!updated) {
+                                                    snackbarHostState.showSnackbar(
+                                                        "Не удалось обновить избранное"
                                                     )
-                                                )
+                                                }
                                             }
                                         }
                                     ) {
@@ -333,10 +408,13 @@ fun NotelyApp(noteDao: NoteDao) {
             }
         }
 
-        if (showDeleteDialog) {
+        if (draft.confirming) {
             AlertDialog(
                 onDismissRequest = {
-                    if (!saving) showDeleteDialog = false
+                    if (!saving) {
+                        draft.confirming = false
+                        draft.flush(noteDao)
+                    }
                 },
                 title = { Text("Удаление заметки") },
                 text = { Text("Удалить заметку? Восстановить её не получится.") },
@@ -344,25 +422,7 @@ fun NotelyApp(noteDao: NoteDao) {
                     TextButton(
                         enabled = !saving,
                         onClick = {
-                            val note = editingNote
-                            if (note != null) {
-                                saving = true
-                                scope.launch {
-                                    try {
-                                        noteDao.deleteNote(note)
-                                        showDeleteDialog = false
-                                        showDialog = false
-                                        editingNote = null
-                                    } catch (e: Exception) {
-                                        showDeleteDialog = false
-                                        errorMessage = "Ошибка удаления"
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            } else {
-                                showDeleteDialog = false
-                            }
+                            draft.delete(noteDao)
                         }
                     ) {
                         Text("Удалить", color = MaterialTheme.colorScheme.error)
@@ -371,17 +431,21 @@ fun NotelyApp(noteDao: NoteDao) {
                 dismissButton = {
                     TextButton(
                         enabled = !saving,
-                        onClick = { showDeleteDialog = false }
+                        onClick = { draft.confirming = false; draft.flush(noteDao) }
                     ) { Text("Отмена") }
                 }
             )
-        } else if (showDialog) {
+        } else if (draft.visible) {
 
             AlertDialog(
 
                 onDismissRequest = {
                     if (!saving) {
-                        showDialog = false
+                        if (draft.title.isBlank() || draft.content.isBlank()) {
+                            draft.cancel(noteDao)
+                        } else {
+                            draft.flush(noteDao, close = true)
+                        }
                     }
                 },
 
@@ -396,11 +460,14 @@ fun NotelyApp(noteDao: NoteDao) {
 
                 text = {
 
-                    Column {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
 
                         OutlinedTextField(
-                            value = title,
-                            onValueChange = { title = it },
+                            value = draft.title,
+                            onValueChange = {
+                                draft.title = it
+                                draft.changed(noteDao)
+                            },
                             label = { Text("Название") },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
@@ -409,8 +476,11 @@ fun NotelyApp(noteDao: NoteDao) {
                         Spacer(Modifier.height(8.dp))
 
                         OutlinedTextField(
-                            value = content,
-                            onValueChange = { content = it },
+                            value = draft.content,
+                            onValueChange = {
+                                draft.content = it
+                                draft.changed(noteDao)
+                            },
                             label = { Text("Текст заметки") },
                             modifier = Modifier.fillMaxWidth(),
                             minLines = 3
@@ -419,13 +489,21 @@ fun NotelyApp(noteDao: NoteDao) {
                         Spacer(Modifier.height(8.dp))
 
                         OutlinedTextField(
-                            value = tag,
-                            onValueChange = { tag = it },
+                            value = draft.tag,
+                            onValueChange = {
+                                draft.tag = it
+                                draft.changed(noteDao)
+                            },
                             label = { Text("Тег") },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
 
+                        Text(
+                            if (draft.saved) "Сохранено автоматически"
+                            else "Автосохранение после ввода названия и текста",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         if (errorMessage.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
 
@@ -443,63 +521,7 @@ fun NotelyApp(noteDao: NoteDao) {
                         enabled = !saving,
                         onClick = {
 
-                            if (title.isBlank() ||
-                                content.isBlank()
-                            ) {
-                                errorMessage =
-                                    "Заполни название и текст"
-                            } else {
-
-                                // Сохраняем введённые данные
-                                val savedTitle = title.trim()
-                                val savedContent = content.trim()
-                                val savedTag = tag.trim()
-                                    .removePrefix("#")
-                                    .ifBlank { "Без тега" }
-
-                                val currentNote = editingNote
-
-                                saving = true
-                                errorMessage = ""
-
-                                scope.launch {
-
-                                    try {
-
-                                        if (currentNote == null) {
-
-                                            noteDao.insertNote(
-                                                NoteEntity(
-                                                    title = savedTitle,
-                                                    content = savedContent,
-                                                    tag = savedTag
-                                                )
-                                            )
-
-                                        } else {
-
-                                            noteDao.updateNote(
-                                                currentNote.copy(
-                                                    title = savedTitle,
-                                                    content = savedContent,
-                                                    tag = savedTag
-                                                )
-                                            )
-                                        }
-
-                                        showDialog = false
-                                        editingNote = null
-
-                                    } catch (e: Exception) {
-
-                                        errorMessage =
-                                            "Ошибка сохранения заметки"
-
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            }
+                            draft.flush(noteDao, close = true)
                         }
                     ) {
                         Text(
@@ -520,7 +542,7 @@ fun NotelyApp(noteDao: NoteDao) {
                             TextButton(
                                 enabled = !saving,
                                 onClick = {
-                                    showDeleteDialog = true
+                                    draft.confirming = true
                                 }
                             ) {
                                 Text(
@@ -532,11 +554,11 @@ fun NotelyApp(noteDao: NoteDao) {
                         TextButton(
                             enabled = !saving,
                             onClick = {
-                                showDialog = false
-                                editingNote = null
+                                if (draft.canUndo) draft.cancel(noteDao)
+                                else draft.flush(noteDao, close = true)
                             }
                         ) {
-                            Text("Отмена")
+                            Text(if (draft.canUndo) "Отмена" else "Закрыть")
                         }
                     }
                 }
